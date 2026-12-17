@@ -1,0 +1,94 @@
+name: Build patched release
+
+on:
+  push:
+    tags:
+      - '9.1.5-ghsa-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PS_VERSION: '9.1.5'
+      RELEASE_DIR: /tmp/ps-release
+      # Community build of the untouched 9.1.5 tag, used as a reference to check our build
+      REFERENCE_XML_URL: https://github.com/Touxten/presta-distributions/releases/download/v9.1.5/prestashop_9.1.5.xml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.1'
+          extensions: mbstring, intl, gd, xml, dom, json, fileinfo, curl, zip, iconv
+          tools: composer
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build release
+        run: |
+          mkdir -p "$RELEASE_DIR"
+          php tools/build/CreateRelease.php --version="$PS_VERSION" --destination-dir="$RELEASE_DIR"
+
+      - name: Checksums
+        working-directory: ${{ env.RELEASE_DIR }}
+        run: |
+          ls -la
+          sha256sum * | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prestashop-${{ env.PS_VERSION }}-${{ github.ref_name }}
+          path: ${{ env.RELEASE_DIR }}
+          retention-days: 90
+
+      - name: Compare the checksum XML with the reference 9.1.5 build
+        run: |
+          curl -fsSL -o /tmp/reference.xml "$REFERENCE_XML_URL"
+          python3 - "$RELEASE_DIR/prestashop_$PS_VERSION.xml" /tmp/reference.xml <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+
+          def flat(path):
+              out = {}
+              def walk(node, prefix):
+                  for child in node:
+                      if child.tag == 'dir':
+                          walk(child, prefix + child.get('name') + '/')
+                      elif child.tag in ('md5file', 'link'):
+                          out[prefix + child.get('name')] = (child.text or '').strip()
+              walk(ET.parse(path).getroot().find('ps_root_dir'), '')
+              return out
+
+          ours, reference = flat(sys.argv[1]), flat(sys.argv[2])
+          patched = {
+              'app/config/admin-api/services.yml',
+              'app/config/admin/security.yml',
+              'app/config/admin/services.yml',
+              'src/PrestaShopBundle/EventListener/API/SSLMiddlewareListener.php',
+              'src/PrestaShopBundle/Form/Admin/AdvancedParameters/AdminAPI/ConfigurationType.php',
+          }
+          added = {'src/PrestaShopBundle/EventListener/Admin/DebugToolbarListener.php'}
+          generated = re.compile(r'^(vendor/bin/|vendor/composer/|vendor/autoload\.php$|LICENSES$)')
+
+          only_ours = sorted(set(ours) - set(reference))
+          only_reference = sorted(set(reference) - set(ours))
+          changed = sorted(k for k in set(ours) & set(reference) if ours[k] != reference[k])
+          print(f'files: ours={len(ours)} reference={len(reference)}')
+          for label, items in (('only in ours', only_ours), ('only in reference', only_reference), ('md5 changed', changed)):
+              print(f'{label} ({len(items)}):', items[:50])
+
+          unexpected = [k for k in only_ours if k not in added] + only_reference \
+              + [k for k in changed if k not in patched and not generated.match(k)]
+          missing = sorted((patched - set(changed)) | (added - set(only_ours)))
+          if unexpected or missing:
+              print(f'UNEXPECTED ({len(unexpected)}):', unexpected[:50])
+              print('PATCH NOT FOUND:', missing)
+              sys.exit(1)
+          print('OK: the build only differs from the reference by the patch and build-generated files')
+          PY
