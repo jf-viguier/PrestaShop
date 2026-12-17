@@ -14,8 +14,6 @@ jobs:
     env:
       PS_VERSION: '9.1.5'
       RELEASE_DIR: /tmp/ps-release
-      # Community build of the untouched 9.1.5 tag, used as a reference to check our build
-      REFERENCE_XML_URL: https://github.com/Touxten/presta-distributions/releases/download/v9.1.5/prestashop_9.1.5.xml
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,11 +46,14 @@ jobs:
           path: ${{ env.RELEASE_DIR }}
           retention-days: 90
 
-      - name: Compare the checksum XML with the reference 9.1.5 build
+      - name: Compare the checksum XML with the official release
         run: |
-          curl -fsSL -o /tmp/reference.xml "$REFERENCE_XML_URL"
+          # Official checksum XML of this version, as autoupgrade gets it
+          curl -fsSL https://api.prestashop-project.org/prestashop \
+            | jq -er --arg v "$PS_VERSION" 'first(.[] | select(.version == $v)) | .xml_download_url' > /tmp/reference-url
+          curl -fsSL -o /tmp/reference.xml "$(cat /tmp/reference-url)"
           python3 - "$RELEASE_DIR/prestashop_$PS_VERSION.xml" /tmp/reference.xml <<'PY'
-          import re, sys, xml.etree.ElementTree as ET
+          import sys, xml.etree.ElementTree as ET
 
           def flat(path):
               out = {}
@@ -65,7 +66,13 @@ jobs:
               walk(ET.parse(path).getroot().find('ps_root_dir'), '')
               return out
 
-          ours, reference = flat(sys.argv[1]), flat(sys.argv[2])
+          ours, official = flat(sys.argv[1]), flat(sys.argv[2])
+
+          # The official release is the "classic" distribution: it adds the PrestaShop SA modules and a metadata file
+          classic_only = ('app/metadata.json',) + tuple(f'modules/{m}/' for m in (
+              'ps_accounts', 'ps_checkout', 'ps_classic_edition', 'ps_eventbus',
+              'ps_facebook', 'ps_mbo', 'psshipping', 'psxmarketingwithgoogle',
+          ))
           patched = {
               'app/config/admin-api/services.yml',
               'app/config/admin/security.yml',
@@ -74,21 +81,28 @@ jobs:
               'src/PrestaShopBundle/Form/Admin/AdvancedParameters/AdminAPI/ConfigurationType.php',
           }
           added = {'src/PrestaShopBundle/EventListener/Admin/DebugToolbarListener.php'}
-          generated = re.compile(r'^(vendor/bin/|vendor/composer/|vendor/autoload\.php$|LICENSES$)')
+          # Expected differences: the autoloader declares the added class, the classic distribution concatenates the
+          # licenses of its modules, and one npm license text differs in the generated third-party notice
+          generated = {
+              'LICENSES',
+              'admin/themes/new-theme/public/thirdPartyNotice.json',
+              'vendor/composer/autoload_classmap.php',
+              'vendor/composer/autoload_static.php',
+          }
 
-          only_ours = sorted(set(ours) - set(reference))
-          only_reference = sorted(set(reference) - set(ours))
-          changed = sorted(k for k in set(ours) & set(reference) if ours[k] != reference[k])
-          print(f'files: ours={len(ours)} reference={len(reference)}')
-          for label, items in (('only in ours', only_ours), ('only in reference', only_reference), ('md5 changed', changed)):
+          only_ours = sorted(set(ours) - set(official))
+          only_official = sorted(k for k in set(official) - set(ours) if not k.startswith(classic_only))
+          changed = sorted(k for k in set(ours) & set(official) if ours[k] != official[k])
+          print(f'files: ours={len(ours)} official={len(official)}')
+          for label, items in (('only in ours', only_ours), ('only in official (classic files excluded)', only_official), ('md5 changed', changed)):
               print(f'{label} ({len(items)}):', items[:50])
 
-          unexpected = [k for k in only_ours if k not in added] + only_reference \
-              + [k for k in changed if k not in patched and not generated.match(k)]
+          unexpected = [k for k in only_ours if k not in added] + only_official \
+              + [k for k in changed if k not in patched | generated]
           missing = sorted((patched - set(changed)) | (added - set(only_ours)))
           if unexpected or missing:
               print(f'UNEXPECTED ({len(unexpected)}):', unexpected[:50])
               print('PATCH NOT FOUND:', missing)
               sys.exit(1)
-          print('OK: the build only differs from the reference by the patch and build-generated files')
+          print('OK: apart from the classic modules, the build only differs from the official release by the patch')
           PY
